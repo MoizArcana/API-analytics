@@ -192,6 +192,25 @@
             color: var(--ink); padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
         }
         .t-ops li .t-count { background: transparent; color: var(--muted); }
+
+        /* Applied-filter chips */
+        .chip-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 20px 0 2px; }
+        .chip {
+            display: inline-flex; align-items: center; gap: 8px;
+            padding: 6px 8px 6px 12px; background: var(--brand-weak); color: var(--ink);
+            border: 1px solid var(--border); border-radius: 999px; font-size: 13px; line-height: 1.1;
+        }
+        .chip b { font-weight: 600; color: var(--muted); }
+        .chip .chip-x {
+            cursor: pointer; border: 0; background: transparent; color: var(--muted);
+            font-size: 16px; line-height: 1; padding: 0 4px; border-radius: 50%;
+        }
+        .chip .chip-x:hover { color: var(--ink); background: var(--border); }
+        .chip-reset {
+            background: transparent; border: 0; color: var(--brand); cursor: pointer;
+            font-size: 13px; font-weight: 600; padding: 6px; margin-left: 2px;
+        }
+        .chip-reset:hover { text-decoration: underline; }
     </style>
 
     <script>
@@ -236,6 +255,9 @@
                 };
                 orgInput.addEventListener("input", upd);
             }
+
+            // Check Logs: restore applied filters + build the chip bar
+            initLogsFilters();
         };
 
         // App/Org map
@@ -464,7 +486,140 @@
             const base = (mode === "analytics") ? "/summary" : "/analytics";
             window.location.href = base + "?env=" + currentEnv;
         }
-    
+
+        // ---------- Check Logs: filter persistence + chip bar ----------
+        const SERVER_FILTERS = {{ filters|default({})|tojson }}; // submitted logs filters ({} on GET)
+        const LS_KEY = "apic_logs_filters";
+
+        const FILTER_LABELS = {
+            timeframe: "Time range", org_name: "Consumer Org", product: "Product",
+            app_name: "App", api_name: "API Name", api_resource_id: "API Resource ID",
+            global_transaction_id: "Global Txn ID", correlation_id: "Correlation ID",
+            request_body: "Request body", response_body: "Response body",
+        };
+        const TF_TEXT = {
+            "1m": "Last 1 minute", "5m": "Last 5 minutes", "15m": "Last 15 minutes",
+            "1h": "Last 1 hour", "4h": "Last 4 hours", "12h": "Last 12 hours",
+            "24h": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days",
+            "all-event": "All Event",
+        };
+        // advanced text fields, each gated by a use_* checkbox
+        const GATED = {
+            api_name: "use_api_name", api_resource_id: "use_api_resource_id",
+            global_transaction_id: "use_global_transaction_id",
+            correlation_id: "use_correlation_id",
+            request_body: "use_request_body", response_body: "use_response_body",
+        };
+        const PLAIN = ["org_name", "product", "app_name"];
+
+        function logsForm() { return document.getElementById("logs-form"); }
+
+        function collectFilters() {
+            const f = logsForm(); if (!f) return {};
+            const out = {};
+            const tf = f.querySelector('[name="timeframe"]');
+            if (tf && tf.value) out.timeframe = tf.value;
+            PLAIN.forEach((n) => {
+                const el = f.querySelector('[name="' + n + '"]');
+                if (el && el.value.trim()) out[n] = el.value.trim();
+            });
+            Object.keys(GATED).forEach((n) => {
+                const chk = f.querySelector('[name="' + GATED[n] + '"]');
+                const el = f.querySelector('[name="' + n + '"]');
+                if (chk && chk.checked && el && el.value.trim()) out[n] = el.value.trim();
+            });
+            return out;
+        }
+
+        function applyFilters(state) {
+            const f = logsForm(); if (!f || !state) return;
+            const tf = f.querySelector('[name="timeframe"]');
+            if (tf && state.timeframe) tf.value = state.timeframe;
+            PLAIN.forEach((n) => {
+                const el = f.querySelector('[name="' + n + '"]');
+                if (el) el.value = state[n] || "";
+            });
+            let anyAdv = false;
+            Object.keys(GATED).forEach((n) => {
+                const chk = f.querySelector('[name="' + GATED[n] + '"]');
+                const el = f.querySelector('[name="' + n + '"]');
+                const on = !!state[n];
+                if (chk) chk.checked = on;
+                if (el) el.value = on ? state[n] : "";
+                if (on) anyAdv = true;
+            });
+            if (anyAdv) { const adv = f.querySelector("details.adv"); if (adv) adv.open = true; }
+        }
+
+        function activeChips() {
+            const s = collectFilters();
+            const chips = [];
+            if (s.timeframe) chips.push({ name: "timeframe", label: FILTER_LABELS.timeframe, text: TF_TEXT[s.timeframe] || s.timeframe });
+            PLAIN.forEach((n) => { if (s[n]) chips.push({ name: n, label: FILTER_LABELS[n], text: s[n] }); });
+            Object.keys(GATED).forEach((n) => { if (s[n]) chips.push({ name: n, label: FILTER_LABELS[n], text: s[n] }); });
+            return chips;
+        }
+
+        function renderChips() {
+            const bar = document.getElementById("filter-chips");
+            if (!bar) return;
+            const chips = activeChips();
+            bar.innerHTML = "";
+            if (!chips.length) return;
+            chips.forEach((c) => {
+                const el = document.createElement("span");
+                el.className = "chip";
+                const b = document.createElement("b");
+                b.textContent = c.label + ": ";
+                el.appendChild(b);
+                el.appendChild(document.createTextNode(c.text));
+                const x = document.createElement("button");
+                x.type = "button"; x.className = "chip-x"; x.textContent = "×";
+                x.title = "Remove this filter";
+                x.addEventListener("click", () => removeFilter(c.name));
+                el.appendChild(x);
+                bar.appendChild(el);
+            });
+            const reset = document.createElement("button");
+            reset.type = "button"; reset.className = "chip-reset"; reset.textContent = "Reset filters";
+            reset.addEventListener("click", resetFilters);
+            bar.appendChild(reset);
+        }
+
+        function removeFilter(name) {
+            const f = logsForm(); if (!f) return;
+            if (name === "timeframe") {
+                const tf = f.querySelector('[name="timeframe"]'); if (tf) tf.value = "24h";
+            } else {
+                const el = f.querySelector('[name="' + name + '"]'); if (el) el.value = "";
+                if (GATED[name]) { const chk = f.querySelector('[name="' + GATED[name] + '"]'); if (chk) chk.checked = false; }
+            }
+            saveFilters();
+            f.submit();
+        }
+
+        function resetFilters() {
+            try { localStorage.removeItem(LS_KEY); } catch (e) {}
+            window.location.href = "/analytics?env=" + currentEnv;
+        }
+
+        function saveFilters() {
+            try { localStorage.setItem(LS_KEY, JSON.stringify(collectFilters())); } catch (e) {}
+        }
+
+        function initLogsFilters() {
+            const f = logsForm(); if (!f) return;
+            let state = (SERVER_FILTERS && Object.keys(SERVER_FILTERS).length) ? SERVER_FILTERS : null;
+            if (!state) {
+                try { const s = localStorage.getItem(LS_KEY); if (s) state = JSON.parse(s); } catch (e) {}
+            }
+            if (state) applyFilters(state);
+            renderChips();
+            f.addEventListener("input", renderChips);
+            f.addEventListener("change", renderChips);
+            f.addEventListener("submit", saveFilters);
+        }
+
     </script>
 </head>
 
@@ -621,7 +776,7 @@
           {% endif %}
         {% endif %}
 {% else %}
-        <form method="POST" class="card">
+        <form method="POST" class="card" id="logs-form">
             <input type="hidden" name="environment" value="{{ environment }}">
 
             <div class="grid">
@@ -863,7 +1018,8 @@
             <option value="cash-deposit-non-bvs-api">
             <option value="sub-bill-payments-api">
             <option value="cash-withdrawal-bvs-api">
-        
+            <option value="bispinteroperability">
+
                         </datalist>
                     </div>
 
@@ -879,7 +1035,13 @@
 
                     <div class="field">
                         <label class="check"><input type="checkbox" name="use_global_transaction_id"> Global Transaction ID</label>
-                        <input type="text" name="global_transaction_id" placeholder="Enter Global Transaction ID">
+                        <input type="text" name="global_transaction_id" placeholder="One or more IDs, separated by commas">
+                    </div>
+
+                    <div class="field">
+                        <label class="check"><input type="checkbox" name="use_correlation_id"> Correlation ID (backend response header)</label>
+                        <input type="text" name="correlation_id" placeholder="x-correlation-id value - groups a full flow">
+                        <div class="hint">Returns every leg of the flow across the selected timeframe (server-side filter on the x-correlation-id header).</div>
                     </div>
 
                     <div class="field">
@@ -899,8 +1061,12 @@
             </div>
         </form>
 
+        <div id="filter-chips" class="chip-bar"></div>
+
+        {% if response %}
         <h2 class="resp-title">Response</h2>
         <pre class="resp">{{ response | tojson(indent=2) }}</pre>
+        {% endif %}
         {% endif %}
     </div>
 </body>

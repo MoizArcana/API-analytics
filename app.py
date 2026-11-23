@@ -92,6 +92,9 @@ def analytics():
     env = request.args.get("env") or request.form.get("environment") or "production"
     ANALYTICS_URL = URL_STAGING if env == "staging" else URL_PRODUCTION
 
+    # Submitted filter values, echoed back so the UI can show/retain active filters
+    filters = request.form.to_dict() if request.method == "POST" else {}
+
     response_data = None
 
     if request.method == "POST":
@@ -121,11 +124,14 @@ def analytics():
             if api_name:
                 params["api_name"] = f"equals:{api_name}"
 
-        # Global Txn ID
+        # Global Txn ID (accepts a comma-separated list: one query per id,
+        # all matching logs combined). A single id behaves exactly as before.
+        gtid_list = []
         if request.form.get("use_global_transaction_id"):
-            gtid = request.form.get("global_transaction_id")
-            if gtid:
-                params["global_transaction_id"] = f"equals:{gtid}"
+            gtid_raw = request.form.get("global_transaction_id") or ""
+            gtid_list = [g.strip() for g in gtid_raw.split(",") if g.strip()]
+            if len(gtid_list) == 1:
+                params["global_transaction_id"] = f"equals:{gtid_list[0]}"
 
         # API Resource ID
         if request.form.get("use_api_resource_id"):
@@ -145,27 +151,51 @@ def analytics():
             if res_body:
                 params["response_body"] = f"contains:{res_body}"
 
+        # Correlation ID (x-correlation-id). No server-side header filter exists in
+        # the IBM events API, so this triggers an in-app scan of the most recent
+        # events (IBM caps paging at limit+offset<=10000) matched on the header.
+        corr_id = ""
+        if request.form.get("use_correlation_id"):
+            corr_id = (request.form.get("correlation_id") or "").strip()
+
         # Fields to fetch
         params["fields"] = (
             "developer_org_title,product_title,"
             "api_name,api_resource_id,app_name,request_http_headers,datetime,"
             "global_transaction_id,request_body,response_body,status_code,"
-            "time_to_serve_request"
+            "time_to_serve_request,backend_response_headers"
         )
 
         try:
             token = get_token()
         except Exception as e:
-            return render_template("analytics.html", response={"error": str(e)}, environment=env, mode="logs")
+            return render_template("analytics.html", response={"error": str(e)}, environment=env, mode="logs", filters=filters)
 
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
         try:
-            res = requests.get(ANALYTICS_URL, headers=headers, params=params)
-            res.raise_for_status()
+            if corr_id:
+                # Server-side header filter: every leg of the flow, full timeframe.
+                events = _correlation_search(
+                    ANALYTICS_URL, token, params["timeframe"], corr_id,
+                    params["fields"] + ",event_id")
+            elif len(gtid_list) > 1:
+                # One lookup per transaction id, results combined (in input order).
+                def _by_gtid(g):
+                    p = dict(params)
+                    p["global_transaction_id"] = f"equals:{g}"
+                    r = requests.get(ANALYTICS_URL, headers=headers, params=p)
+                    r.raise_for_status()
+                    return r.json().get("events", [])
 
-            raw = res.json()
-            events = raw.get("events", [])
+                events = []
+                with ThreadPoolExecutor(max_workers=min(len(gtid_list), 10)) as ex:
+                    for evs in ex.map(_by_gtid, gtid_list):
+                        events.extend(evs)
+            else:
+                res = requests.get(ANALYTICS_URL, headers=headers, params=params)
+                res.raise_for_status()
+                events = res.json().get("events", [])
 
             reordered_events = []
 
@@ -175,6 +205,17 @@ def analytics():
                 for header in ev.get("request_http_headers", []):
                     if "X-Channel" in header:
                         x_channel = header["X-Channel"]
+                        break
+
+                # Extract x-correlation-id from backend response headers
+                x_correlation_id = None
+                for header in ev.get("backend_response_headers", []):
+                    if isinstance(header, dict):
+                        for hk, hv in header.items():
+                            if hk.lower() == "x-correlation-id":
+                                x_correlation_id = hv
+                                break
+                    if x_correlation_id:
                         break
 
                 # Remove existing X-Channel in API response to avoid duplicates
@@ -191,6 +232,7 @@ def analytics():
                 ordered["X-Channel"] = x_channel
                 ordered["datetime"] = ev.get("datetime")
                 ordered["global_transaction_id"] = ev.get("global_transaction_id")
+                ordered["x_correlation_id"] = x_correlation_id
                 ordered["request_body"] = ev.get("request_body")
                 ordered["response_body"] = ev.get("response_body")
                 ordered["status_code"] = ev.get("status_code")
@@ -210,7 +252,7 @@ def analytics():
         except Exception as e:
             response_data = {"error": str(e)}
 
-    return render_template("analytics.html", response=response_data, environment=env, mode="logs")
+    return render_template("analytics.html", response=response_data, environment=env, mode="logs", filters=filters)
 
 
 def _events_get(url, token, params):
@@ -218,6 +260,35 @@ def _events_get(url, token, params):
     r = requests.get(url, headers=headers, params=params, timeout=30)
     r.raise_for_status()
     return r.json()
+
+
+# Header fields that carry x-correlation-id. IBM supports a server-side filter
+# addressing a specific header key: header[x-correlation-id]=equals:<value>.
+# Union across these catches every leg of a flow (upstream + downstream).
+CORR_HEADER_FIELDS = ("response_http_headers", "backend_response_headers", "request_http_headers")
+
+
+def _correlation_search(url, token, tf, cid, fields):
+    """Every leg of a flow by x-correlation-id, via IBM's bracketed server-side
+    header filter. Runs across the full timeframe (no paging limit), unioned over
+    the header fields and deduped by event_id. Returns a datetime-sorted list."""
+    cid = (cid or "").strip()
+
+    def _q(field):
+        return _events_get(url, token, {
+            "timeframe": tf,
+            field + "[x-correlation-id]": "equals:" + cid,
+            "limit": 1000,
+            "fields": fields,
+        }).get("events", [])
+
+    seen = {}
+    with ThreadPoolExecutor(max_workers=len(CORR_HEADER_FIELDS)) as ex:
+        for evs in ex.map(_q, CORR_HEADER_FIELDS):
+            for ev in evs:
+                key = ev.get("event_id") or (ev.get("global_transaction_id"), ev.get("datetime"))
+                seen[key] = ev
+    return sorted(seen.values(), key=lambda e: e.get("datetime") or "")
 
 
 def _rank(count_map):
