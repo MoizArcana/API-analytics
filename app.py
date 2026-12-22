@@ -200,11 +200,16 @@ def analytics():
             reordered_events = []
 
             for ev in events:
-                # Extract X-Channel from headers array
+                # Extract X-Channel from headers array (header name is case-insensitive:
+                # some gateways send "X-Channel", others "x-channel")
                 x_channel = None
                 for header in ev.get("request_http_headers", []):
-                    if "X-Channel" in header:
-                        x_channel = header["X-Channel"]
+                    if isinstance(header, dict):
+                        for hk, hv in header.items():
+                            if hk.lower() == "x-channel":
+                                x_channel = hv
+                                break
+                    if x_channel is not None:
                         break
 
                 # Extract x-correlation-id from backend response headers
