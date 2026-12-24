@@ -1,5 +1,6 @@
 from flask import Flask, render_template, request, Response
 import os
+import json
 import requests
 import time
 from collections import OrderedDict
@@ -227,6 +228,17 @@ def analytics():
                 if "X-Channel" in ev:
                     del ev["X-Channel"]
 
+                # Flatten request headers [{k: v}, ...] into a single {k: v}
+                # object. Sensitive header values are redacted (never shown).
+                REDACT_HEADERS = {"x-hash-value"}
+                req_headers = OrderedDict()
+                for header in ev.get("request_http_headers", []):
+                    if isinstance(header, dict):
+                        for hk, hv in header.items():
+                            req_headers[hk] = (
+                                "<REDACTED>" if hk.lower() in REDACT_HEADERS else hv
+                            )
+
                 # Build ordered dict
                 ordered = OrderedDict()
                 ordered["developer_org_title"] = ev.get("developer_org_title")
@@ -238,6 +250,8 @@ def analytics():
                 ordered["datetime"] = ev.get("datetime")
                 ordered["global_transaction_id"] = ev.get("global_transaction_id")
                 ordered["x_correlation_id"] = x_correlation_id
+                ordered["request_http_headers"] = json.dumps(
+                    req_headers, ensure_ascii=False, separators=(",", ":"))
                 ordered["request_body"] = ev.get("request_body")
                 ordered["response_body"] = ev.get("response_body")
                 ordered["status_code"] = ev.get("status_code")
